@@ -1,0 +1,35 @@
+{
+  "name": "koishi-plugin-yokai-milky",
+  "description": "为 koishi-plugin-yokai 提供 Milky 协议互动、群管、事件与查询能力扩展",
+  "version": "0.1.0",
+  "private": true,
+  "main": "lib/index.js",
+  "typings": "lib/index.d.ts",
+  "files": [
+    "lib"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "chatbot",
+    "koishi",
+    "plugin",
+    "yokai",
+    "milky"
+  ],
+  "peerDependencies": {
+    "koishi": "^4.18.11",
+    "koishi-plugin-yokai": "*"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "koishi": {
+    "service": {
+      "required": [
+        "yokai"
+      ]
+    }
+  }
+}
