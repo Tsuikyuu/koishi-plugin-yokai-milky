@@ -6,10 +6,21 @@ interface CachedRole {
   readonly expiresAt: number
 }
 
+export interface GroupManagersSnapshot {
+  readonly owner?: string
+  readonly admins: ReadonlyArray<string>
+}
+
+interface CachedManagers {
+  readonly snapshot: GroupManagersSnapshot
+  readonly expiresAt: number
+}
+
 export interface GroupRoleCache {
   readonly getBotRole: (groupId: number) => Promise<MilkyGroupRole | undefined>
   readonly peekBotRole: (groupId: number) => MilkyGroupRole | undefined
   readonly getMemberRole: (groupId: number, userId: number) => Promise<MilkyGroupRole | undefined>
+  readonly getGroupManagers: (groupId: number) => Promise<GroupManagersSnapshot | undefined>
   readonly invalidate: (groupId: number) => void
   readonly clear: () => void
 }
@@ -22,6 +33,7 @@ export const createGroupRoleCache = (
   now: () => number = () => Date.now(),
 ): GroupRoleCache => {
   const botRoles = new Map<number, CachedRole>()
+  const groupManagers = new Map<number, CachedManagers>()
 
   const peekBotRole = (groupId: number): MilkyGroupRole | undefined => {
     const cached = botRoles.get(groupId)
@@ -58,15 +70,45 @@ export const createGroupRoleCache = (
     return role
   }
 
+  const getGroupManagers = async (groupId: number): Promise<GroupManagersSnapshot | undefined> => {
+    const cached = groupManagers.get(groupId)
+    if (cached !== undefined) {
+      if (cached.expiresAt > now()) return cached.snapshot
+      groupManagers.delete(groupId)
+    }
+    const bot = getBot()
+    if (bot === undefined || typeof bot.internal.getGroupMemberList !== "function") return undefined
+    try {
+      const { members } = await bot.internal.getGroupMemberList(groupId)
+      let owner: string | undefined
+      const admins: string[] = []
+      for (const member of members) {
+        if (member.role === "owner") owner = String(member.user_id)
+        else if (member.role === "admin") admins.push(String(member.user_id))
+      }
+      const snapshot: GroupManagersSnapshot = {
+        ...(owner === undefined ? {} : { owner }),
+        admins,
+      }
+      groupManagers.set(groupId, { snapshot, expiresAt: now() + ttlMs })
+      return snapshot
+    } catch {
+      return undefined
+    }
+  }
+
   return {
     getBotRole,
     peekBotRole,
     getMemberRole,
+    getGroupManagers,
     invalidate: (groupId) => {
       botRoles.delete(groupId)
+      groupManagers.delete(groupId)
     },
     clear: () => {
       botRoles.clear()
+      groupManagers.clear()
     },
   }
 }

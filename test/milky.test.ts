@@ -102,6 +102,21 @@ const createMockBot = (
         },
       }
     },
+    getGroupMemberList: async (group_id) => ({
+      members: Object.entries(roles).map(([uid, role]) => ({
+        user_id: Number(uid),
+        nickname: `user-${uid}`,
+        sex: "unknown",
+        group_id,
+        card: `card-${uid}`,
+        title: "",
+        level: 10,
+        role,
+        join_time: 1_600_000_000,
+        last_sent_time: 1_700_000_000,
+        shut_up_end_time: null,
+      })),
+    }),
     getUserProfile: async (user_id) => ({
       nickname: `profile-${user_id}`,
       qid: "",
@@ -344,7 +359,7 @@ test("Milky event bridge emits declared events, respects nudge wake cooldown, an
 })
 
 test("Milky tools and context provider handle milky and non-milky channels cleanly", async () => {
-  const { bot } = createMockBot({ "10001": "admin", "20001": "member" })
+  const { bot } = createMockBot({ "10000": "owner", "10001": "admin", "20001": "member", "20002": "admin" })
   const roleCache = createGroupRoleCache(() => bot)
   const config = makeConfig()
   const tools = new Map(buildMilkyTools(config, () => bot).map((t) => [t.definition.name, t]))
@@ -386,7 +401,7 @@ test("Milky tools and context provider handle milky and non-milky channels clean
   const contextProvider = createMilkyContextProvider(roleCache)
   assert.deepEqual(
     await contextProvider({ characterId: defaultCharacterId, channel: { platform: "milky", channelId: "888" }, direct: false }),
-    [{ content: `<milky-channel scene="group" role="admin" />` }],
+    [{ content: `<milky-channel scene="group" role="admin" owner="10000" admins="10001,20002" />` }],
   )
   assert.deepEqual(
     await contextProvider({ characterId: defaultCharacterId, channel: { platform: "onebot", channelId: "888" }, direct: false }),

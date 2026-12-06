@@ -101,6 +101,10 @@ export interface MilkyInternal {
     user_id: number,
     no_cache?: boolean,
   ) => Promise<{ readonly member: MilkyGroupMemberInfo }>
+  readonly getGroupMemberList?: (
+    group_id: number,
+    no_cache?: boolean,
+  ) => Promise<{ readonly members: ReadonlyArray<MilkyGroupMemberInfo> }>
   readonly getUserProfile: (user_id: number) => Promise<MilkyUserProfile>
   readonly getGroupInfo: (group_id: number, no_cache?: boolean) => Promise<{ readonly group: MilkyGroupInfo }>
   readonly getGroupAnnouncements: (

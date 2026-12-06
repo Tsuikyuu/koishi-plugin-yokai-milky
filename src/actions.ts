@@ -186,7 +186,7 @@ export const buildMilkyActions = (
       name: "mute",
       requiredAttributes: ["user", "seconds"],
       body: "empty",
-      prompt: `<mute user="用户ID" seconds="0-${config.safety.maxMuteSeconds}" />：禁言群成员（seconds="0" 表示解除禁言，需群管权限）`,
+      prompt: `<mute user="用户ID" seconds="0-${config.safety.maxMuteSeconds}" />：禁言群成员（seconds="0" 表示解除禁言，需群管权限；管理员不可禁言 <milky-channel> 中的 owner 或其他 admins）`,
       validate: (action, ctx) => {
         const group = requireMilkyGroup(ctx)
         if ("error" in group) return group.error

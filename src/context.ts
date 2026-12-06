@@ -9,9 +9,15 @@ export const createMilkyContextProvider = (roleCache: GroupRoleCache): Extension
   }
   const scene = parseChannelScene(query.channel.channelId)
   if (scene === undefined || scene.scene !== "group") return []
-  const role = await roleCache.getBotRole(scene.peerId)
-  if (role === undefined) {
-    return [{ content: `<milky-channel scene="group" />` }]
-  }
-  return [{ content: `<milky-channel scene="group" role="${role}" />` }]
+  const [role, managers] = await Promise.all([
+    roleCache.getBotRole(scene.peerId),
+    roleCache.getGroupManagers(scene.peerId),
+  ])
+  const attrs = [
+    `scene="group"`,
+    ...(role === undefined ? [] : [`role="${role}"`]),
+    ...(managers?.owner === undefined ? [] : [`owner="${managers.owner}"`]),
+    ...(managers !== undefined && managers.admins.length > 0 ? [`admins="${managers.admins.join(",")}"`] : []),
+  ].join(" ")
+  return [{ content: `<milky-channel ${attrs} />` }]
 }
