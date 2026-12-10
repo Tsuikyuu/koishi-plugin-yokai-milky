@@ -3,6 +3,7 @@ import type {} from "koishi-plugin-yokai"
 import { buildMilkyActions } from "./actions"
 import { Config } from "./config"
 import { createMilkyContextProvider } from "./context"
+import { buildMilkyElements } from "./elements"
 import { bindMilkyInternalSessionListener, buildMilkyEventDeclarations, createMilkyEventBridge } from "./events"
 import { resolveOnlineMilkyBot } from "./milky/client"
 import { createGroupRoleCache } from "./milky/roles"
@@ -25,6 +26,11 @@ export function apply(ctx: Context, config: Config) {
   const events = buildMilkyEventDeclarations(config)
   if (events.length > 0) {
     ctx.yokai.registerEvents(events)
+  }
+
+  const elements = buildMilkyElements(config)
+  if (elements.length > 0) {
+    ctx.yokai.registerElements(elements)
   }
 
   const tools = buildMilkyTools(config, getBot)
