@@ -2,6 +2,7 @@ import type { ExtensionTool, ToolCallOutput } from "koishi-plugin-yokai"
 import type { Config } from "./config"
 import type { MilkyBotResolver, MilkyForwardedMessage } from "./milky/client"
 import { parseChannelScene, parsePositiveInt } from "./milky/ids"
+import { formatReactionForHistory } from "./milky/reactions"
 
 const asArgsRecord = (args: unknown): Readonly<Record<string, unknown>> =>
   typeof args === "object" && args !== null ? Object.fromEntries(Object.entries(args)) : {}
@@ -11,21 +12,52 @@ const softError = (error: string, detail?: string): ToolCallOutput => ({
   content: JSON.stringify(detail === undefined ? { ok: false, error } : { ok: false, error, detail }),
 })
 
-const summarizeSegments = (segments: MilkyForwardedMessage["segments"]): string =>
+export const summarizeSegments = (segments: MilkyForwardedMessage["segments"]): string =>
   segments
     .map((segment) => {
       if (segment.type === "text" && typeof segment.data?.text === "string") return segment.data.text
+      if (segment.type === "markdown" && typeof segment.data?.content === "string") return segment.data.content
       if (segment.type === "mention") {
-        const name = typeof segment.data?.name === "string" ? segment.data.name : String(segment.data?.user_id ?? "")
-        return `@${name}`
+        const rawName = typeof segment.data?.name === "string" ? segment.data.name.trim() : ""
+        const target = rawName !== "" ? rawName : String(segment.data?.user_id ?? "")
+        return `@${target}`
       }
-      if (segment.type === "image") {
-        const summary = typeof segment.data?.summary === "string" && segment.data.summary !== "" ? segment.data.summary : "图片"
+      if (segment.type === "mention_all") return "@全体成员"
+      if (segment.type === "face") {
+        const faceId = typeof segment.data?.face_id === "string" ? segment.data.face_id : ""
+        return faceId === "" ? "[表情]" : `[${formatReactionForHistory("face", faceId)}]`
+      }
+      if (segment.type === "market_face") {
+        const summary =
+          typeof segment.data?.summary === "string" && segment.data.summary.trim() !== ""
+            ? segment.data.summary.trim()
+            : "商城表情"
         return `[${summary}]`
       }
+      if (segment.type === "image") {
+        const fallback = segment.data?.sub_type === "sticker" ? "表情包" : "图片"
+        const summary =
+          typeof segment.data?.summary === "string" && segment.data.summary.trim() !== ""
+            ? segment.data.summary.trim()
+            : fallback
+        return `[${summary}]`
+      }
+      if (segment.type === "file") {
+        const fileName =
+          typeof segment.data?.file_name === "string" && segment.data.file_name.trim() !== ""
+            ? segment.data.file_name.trim()
+            : ""
+        return fileName === "" ? "[文件]" : `[文件:${fileName}]`
+      }
+      if (segment.type === "record") return "[语音]"
+      if (segment.type === "video") return "[视频]"
       if (segment.type === "forward") {
-        const title = typeof segment.data?.title === "string" ? segment.data.title : "合并转发"
-        return `[${title}]`
+        const title =
+          typeof segment.data?.title === "string" && segment.data.title.trim() !== ""
+            ? segment.data.title.trim()
+            : "合并转发"
+        const nestedId = typeof segment.data?.forward_id === "string" ? segment.data.forward_id.trim() : ""
+        return nestedId === "" ? `[${title}]` : `[${title}｜forward_id=${nestedId}]`
       }
       return `[${segment.type}]`
     })
@@ -157,11 +189,11 @@ export const buildMilkyTools = (config: Config, getBot: MilkyBotResolver): Reado
     tools.push({
       definition: {
         name: "milky-forward-read",
-        description: "按 forward_id 读取 Milky 合并转发聊天记录的内容",
+        description: "按消息 <forward> 标签中的 forward_id 读取 Milky 合并转发聊天记录的完整内容",
         parameters: {
           type: "object",
           properties: {
-            forwardId: { type: "string", description: "合并转发消息的 forward_id" },
+            forwardId: { type: "string", description: "合并转发消息 <forward> 上的 forward_id" },
           },
           required: ["forwardId"],
           additionalProperties: false,
@@ -174,18 +206,22 @@ export const buildMilkyTools = (config: Config, getBot: MilkyBotResolver): Reado
         const args = asArgsRecord(rawArgs)
         const forwardId = typeof args.forwardId === "string" ? args.forwardId.trim() : ""
         if (forwardId === "") return softError("invalid_forward_id")
-        const { messages } = await bot.internal.getForwardedMessages(forwardId)
-        return {
-          ok: true,
-          content: JSON.stringify({
+        try {
+          const { messages } = await bot.internal.getForwardedMessages(forwardId)
+          return {
             ok: true,
-            count: messages.length,
-            messages: messages.slice(0, 30).map((item) => ({
-              sender: item.sender_name,
-              time: item.time,
-              content: summarizeSegments(item.segments),
-            })),
-          }),
+            content: JSON.stringify({
+              ok: true,
+              count: messages.length,
+              messages: messages.slice(0, 30).map((item) => ({
+                sender: item.sender_name,
+                time: item.time,
+                content: summarizeSegments(item.segments),
+              })),
+            }),
+          }
+        } catch (error) {
+          return softError("forward_read_failed", error instanceof Error ? error.message : String(error))
         }
       },
     })
