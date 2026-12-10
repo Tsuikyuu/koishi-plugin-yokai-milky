@@ -1,17 +1,19 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { h } from "koishi"
 import type { ActionExecutionContext, ChannelEventInput, ToolCallContext } from "koishi-plugin-yokai"
 
 const defaultCharacterId = "default" as ActionExecutionContext["characterId"]
 import { buildMilkyActions } from "../src/actions"
 import { defaultConfig, type Config } from "../src/config"
 import { createMilkyContextProvider } from "../src/context"
+import { buildMilkyElements } from "../src/elements"
 import { buildMilkyEventDeclarations, createMilkyEventBridge } from "../src/events"
 import type { MilkyBotHandle, MilkyGroupRole, MilkyInternal } from "../src/milky/client"
 import { decodeMilkyMessageId, encodeMilkyMessageId, parseChannelScene } from "../src/milky/ids"
 import { formatReactionForHistory, resolveReactionInput } from "../src/milky/reactions"
 import { canModerateRole, createGroupRoleCache } from "../src/milky/roles"
-import { buildMilkyTools } from "../src/tools"
+import { buildMilkyTools, summarizeSegments } from "../src/tools"
 
 const makeConfig = (override?: {
   readonly actions?: Partial<Config["actions"]>
@@ -407,4 +409,119 @@ test("Milky tools and context provider handle milky and non-milky channels clean
     await contextProvider({ characterId: defaultCharacterId, channel: { platform: "onebot", channelId: "888" }, direct: false }),
     [],
   )
+})
+
+test("Milky forward element parser preserves <forward> semantics, extracts raw preview, and formats nested forwarded segments", async () => {
+  const enabledElements = buildMilkyElements(makeConfig({ tools: { forwardRead: true } }))
+  const disabledElements = buildMilkyElements(makeConfig({ tools: { forwardRead: false } }))
+  const forwardSpec = enabledElements[0]
+  assert.ok(forwardSpec !== undefined)
+  assert.equal(forwardSpec.name, "forward")
+  assert.ok(forwardSpec.prompt.includes("milky-forward-read"))
+  assert.ok(!disabledElements[0]?.prompt.includes("milky-forward-read"))
+
+  const el = h("milky:forward", {
+    forwardId: "fwd-abc",
+    title: "群聊的聊天记录",
+    summary: "查看2条转发消息",
+  })
+
+  // History sync (no rawEvent): parses forward_id, title, summary from element attrs
+  assert.deepEqual(forwardSpec.parse(el, { platform: "milky", channelId: "888" }), {
+    attributes: {
+      forward_id: "fwd-abc",
+      title: "群聊的聊天记录",
+      summary: "查看2条转发消息",
+    },
+  })
+
+  // Realtime session (with Milky rawEvent): also extracts preview lines matching forward_id
+  assert.deepEqual(
+    forwardSpec.parse(el, {
+      platform: "milky",
+      channelId: "888",
+      rawEvent: {
+        event_type: "message_receive",
+        data: {
+          segments: [
+            {
+              type: "forward",
+              data: {
+                forward_id: "fwd-other",
+                title: "别的记录",
+                preview: ["不应命中"],
+                summary: "查看1条转发消息",
+              },
+            },
+            {
+              type: "forward",
+              data: {
+                forward_id: "fwd-abc",
+                title: "群聊的聊天记录",
+                preview: ["张三: 今晚开黑吗", "李四: 来！"],
+                summary: "查看2条转发消息",
+              },
+            },
+          ],
+        },
+      },
+    }),
+    {
+      attributes: {
+        forward_id: "fwd-abc",
+        title: "群聊的聊天记录",
+        summary: "查看2条转发消息",
+      },
+      text: "张三: 今晚开黑吗\n李四: 来！",
+    },
+  )
+
+  // Non-milky or empty element returns undefined
+  assert.equal(forwardSpec.parse(el, { platform: "onebot", channelId: "888" }), undefined)
+  assert.equal(forwardSpec.parse(h("milky:forward", {}), { platform: "milky", channelId: "888" }), undefined)
+
+  // summarizeSegments formats nested forward_id and rich Milky segment types
+  const summaryText = summarizeSegments([
+    { type: "text", data: { text: "看这个 " } },
+    { type: "mention", data: { user_id: 20001, name: "张三" } },
+    { type: "text", data: { text: " " } },
+    { type: "mention_all", data: {} },
+    { type: "face", data: { face_id: "179" } },
+    { type: "image", data: { sub_type: "sticker", summary: "" } },
+    { type: "file", data: { file_name: "日志.txt" } },
+    { type: "record", data: {} },
+    { type: "video", data: {} },
+    { type: "forward", data: { forward_id: "fwd-nested-9", title: "子聊天记录" } },
+  ])
+  assert.equal(
+    summaryText,
+    "看这个 @张三 @全体成员[face|179(doge)][表情包][文件:日志.txt][语音][视频][子聊天记录｜forward_id=fwd-nested-9]",
+  )
+
+  // milky-forward-read returns soft error when backend RPC throws
+  const failingBot: MilkyBotHandle = {
+    ...createMockBot({}).bot,
+    internal: {
+      ...createMockBot({}).bot.internal,
+      getForwardedMessages: async () => {
+        throw new Error("forward expired")
+      },
+    },
+  }
+  const forwardTool = buildMilkyTools(makeConfig(), () => failingBot).find(
+    (item) => item.definition.name === "milky-forward-read",
+  )
+  assert.ok(forwardTool !== undefined)
+  const failedRes = await forwardTool.execute(
+    { forwardId: "fwd-expired" },
+    {
+      characterId: defaultCharacterId,
+      channel: { platform: "milky", channelId: "888" },
+      direct: false,
+      triggerType: "message",
+      readInboundImage: () => undefined,
+    },
+  )
+  assert.equal(failedRes.ok, false)
+  assert.ok(failedRes.content.includes("forward_read_failed"))
 })
