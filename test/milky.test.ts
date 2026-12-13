@@ -261,6 +261,10 @@ test("Milky actions enforce safety guardrails, role permissions, and execute Mil
   assert.deepEqual(resolveReactionInput("doge"), { reaction: "179", reactionType: "face" })
   assert.equal(formatReactionForHistory("face", "76"), "face|76(赞)")
   assert.equal(formatReactionForHistory("emoji", "128077"), "emoji|128077(👍)")
+  // 入站回应的只读回显可反查全量词表（含 QQNT 新表情），出站名称解析仍只认受限预设
+  assert.equal(formatReactionForHistory("face", "354"), "face|354(尊嘟假嘟)")
+  assert.equal(formatReactionForHistory("face", "99999"), "face|99999")
+  assert.equal(resolveReactionInput("尊嘟假嘟"), undefined)
 
   // Recall: self allowed, other blocked when recallAllowOthers is false
   const recall = actions.get("recall")
@@ -487,6 +491,8 @@ test("Milky forward element parser preserves <forward> semantics, extracts raw p
     { type: "text", data: { text: " " } },
     { type: "mention_all", data: {} },
     { type: "face", data: { face_id: "179" } },
+    { type: "face", data: { face_id: "514" } },
+    { type: "face", data: { face_id: "99999" } },
     { type: "image", data: { sub_type: "sticker", summary: "" } },
     { type: "file", data: { file_name: "日志.txt" } },
     { type: "record", data: {} },
@@ -495,7 +501,7 @@ test("Milky forward element parser preserves <forward> semantics, extracts raw p
   ])
   assert.equal(
     summaryText,
-    "看这个 @张三 @全体成员[face|179(doge)][表情包][文件:日志.txt][语音][视频][子聊天记录｜forward_id=fwd-nested-9]",
+    "看这个 @张三 @全体成员[表情:doge][表情:王者连招][表情:99999][表情包][文件:日志.txt][语音][视频][子聊天记录｜forward_id=fwd-nested-9]",
   )
 
   // milky-forward-read returns soft error when backend RPC throws

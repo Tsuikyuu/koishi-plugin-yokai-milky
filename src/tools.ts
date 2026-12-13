@@ -1,8 +1,8 @@
 import type { ExtensionTool, ToolCallOutput } from "koishi-plugin-yokai"
 import type { Config } from "./config"
 import type { MilkyBotResolver, MilkyForwardedMessage } from "./milky/client"
+import { faceName } from "./milky/faces"
 import { parseChannelScene, parsePositiveInt } from "./milky/ids"
-import { formatReactionForHistory } from "./milky/reactions"
 
 const asArgsRecord = (args: unknown): Readonly<Record<string, unknown>> =>
   typeof args === "object" && args !== null ? Object.fromEntries(Object.entries(args)) : {}
@@ -25,7 +25,7 @@ export const summarizeSegments = (segments: MilkyForwardedMessage["segments"]): 
       if (segment.type === "mention_all") return "@全体成员"
       if (segment.type === "face") {
         const faceId = typeof segment.data?.face_id === "string" ? segment.data.face_id : ""
-        return faceId === "" ? "[表情]" : `[${formatReactionForHistory("face", faceId)}]`
+        return faceId === "" ? "[表情]" : `[表情:${faceName(faceId) ?? faceId}]`
       }
       if (segment.type === "market_face") {
         const summary =

@@ -1,3 +1,5 @@
+import { faceName } from "./faces"
+
 export interface ReactionPreset {
   readonly key: string
   readonly reaction: string
@@ -5,6 +7,7 @@ export interface ReactionPreset {
   readonly label: string
 }
 
+// 群消息贴表情仅支持有限子集：出站 <react> 的名称解析只认这份预设，不放开为全量 qface 词表。
 export const CommonReactionPresets: ReadonlyArray<ReactionPreset> = [
   { key: "face|76", reaction: "76", reactionType: "face", label: "赞" },
   { key: "face|66", reaction: "66", reactionType: "face", label: "爱心" },
@@ -75,7 +78,8 @@ export const resolveReactionInput = (raw: string): ResolvedReaction | undefined 
 
 export const formatReactionForHistory = (reactionType: string, faceId: string): string => {
   if (reactionType === "face") {
-    const label = faceLabelById.get(faceId)
+    // 入站回应可能使用预设之外的表情，只读回显时用全量词表反查名称
+    const label = faceLabelById.get(faceId) ?? faceName(faceId)
     return label === undefined ? `face|${faceId}` : `face|${faceId}(${label})`
   }
   if (reactionType === "emoji" && /^\d+$/.test(faceId)) {
