@@ -357,9 +357,124 @@ test("Milky event bridge emits declared events, respects nudge wake cooldown, an
 
   assert.equal(emitted.length, 4)
   assert.equal(emitted[0]?.wake, true)
+  assert.equal(emitted[0]?.debounce, true)
+  assert.equal(emitted[0]?.actor, "20001")
   assert.equal(emitted[1]?.wake, undefined)
   assert.equal(emitted[2]?.wake, true)
+  assert.equal(emitted[2]?.debounce, true)
+  assert.equal(emitted[2]?.actor, "20001")
   assert.equal(emitted[3]?.wake, undefined)
+
+  // Default config (nudgeWakeCooldownSeconds = 0) matches @ behavior: rapid group & private pokes all emit debounced wakes with actor
+  const defaultEmitted: ChannelEventInput[] = []
+  const defaultBridge = createMilkyEventBridge(
+    makeConfig(),
+    async (event) => {
+      defaultEmitted.push(event)
+      return true
+    },
+    roleCache,
+    () => currentMs,
+  )
+  await defaultBridge.handleInternalEvent(
+    "milky/group-nudge",
+    "10001",
+    { group_id: 777, sender_id: 20001, receiver_id: 10001, display_action: "拍了拍", display_suffix: "头" },
+    10_000,
+  )
+  await defaultBridge.handleInternalEvent(
+    "milky/group-nudge",
+    "10001",
+    { group_id: 777, sender_id: 20002, receiver_id: 10001, display_action: "戳了戳", display_suffix: "" },
+    11_000,
+  )
+  await defaultBridge.handleInternalEvent(
+    "milky/friend-nudge",
+    "10001",
+    { user_id: 30001, is_self_send: false, is_self_receive: true, display_action: "拍了拍", display_suffix: "肩膀" },
+    12_000,
+  )
+  await defaultBridge.handleInternalEvent(
+    "milky/friend-nudge",
+    "10001",
+    { user_id: 30001, is_self_send: true, is_self_receive: true, display_action: "拍了拍", display_suffix: "" },
+    13_000,
+  )
+  assert.equal(defaultEmitted.length, 4)
+  assert.deepEqual(
+    defaultEmitted.map((e) => ({
+      channelId: e.channel.channelId,
+      wake: e.wake,
+      debounce: e.debounce,
+      actor: e.actor,
+      autoBind: e.autoBind,
+    })),
+    [
+      { channelId: "777", wake: true, debounce: true, actor: "20001", autoBind: undefined },
+      { channelId: "777", wake: true, debounce: true, actor: "20002", autoBind: undefined },
+      { channelId: "private:30001", wake: true, debounce: true, actor: "30001", autoBind: true },
+      { channelId: "private:30001", wake: undefined, debounce: undefined, actor: undefined, autoBind: undefined },
+    ],
+  )
+
+  // Even when nudgeWakeCooldownSeconds > 0, pokes arriving while a debounced turn is still in-flight coalesce with wake=true,
+  // and post-turn cooldown begins when the in-flight turn resolves
+  const pendingTurnResolvers: Array<() => void> = []
+  const flushPendingTurns = () => {
+    for (const resolve of pendingTurnResolvers.splice(0)) {
+      resolve()
+    }
+  }
+  const inFlightEmitted: ChannelEventInput[] = []
+  const inFlightBridge = createMilkyEventBridge(
+    makeConfig({ events: { nudgeWakeCooldownSeconds: 30 } }),
+    (event) => {
+      inFlightEmitted.push(event)
+      if (!event.wake) return Promise.resolve(true)
+      return new Promise<boolean>((resolve) => {
+        pendingTurnResolvers.push(() => resolve(true))
+      })
+    },
+    roleCache,
+    () => currentMs,
+  )
+  const p1 = inFlightBridge.handleInternalEvent(
+    "milky/group-nudge",
+    "10001",
+    { group_id: 999, sender_id: 20001, receiver_id: 10001 },
+    10_000,
+  )
+  const p2 = inFlightBridge.handleInternalEvent(
+    "milky/group-nudge",
+    "10001",
+    { group_id: 999, sender_id: 20001, receiver_id: 10001 },
+    11_000,
+  )
+  assert.equal(inFlightEmitted.length, 2)
+  assert.equal(inFlightEmitted[0]?.wake, true)
+  assert.equal(inFlightEmitted[1]?.wake, true) // Coalesced during in-flight debounce window!
+  currentMs = 15_000
+  flushPendingTurns()
+  await Promise.all([p1, p2])
+
+  // Now turn finished at currentMs=15_000 -> poke at 20_000 is within 30s cooldown, poke at 46_000 wakes again
+  await inFlightBridge.handleInternalEvent(
+    "milky/group-nudge",
+    "10001",
+    { group_id: 999, sender_id: 20001, receiver_id: 10001 },
+    20_000,
+  )
+  assert.equal(inFlightEmitted[2]?.wake, undefined)
+
+  const p4 = inFlightBridge.handleInternalEvent(
+    "milky/group-nudge",
+    "10001",
+    { group_id: 999, sender_id: 20001, receiver_id: 10001 },
+    46_000,
+  )
+  assert.equal(inFlightEmitted[3]?.wake, true)
+  flushPendingTurns()
+  await p4
 
   // Admin change invalidates role cache
   await bridge.handleInternalEvent("milky/group-admin-change", "10001", { group_id: 777, user_id: 10001, operator_id: 1, is_set: false })

@@ -62,7 +62,7 @@ export const defaultConfig = (): Config => ({
   events: {
     nudge: true,
     wakeOnNudge: true,
-    nudgeWakeCooldownSeconds: 30,
+    nudgeWakeCooldownSeconds: 0,
     recall: true,
     reaction: true,
     mute: true,
@@ -103,8 +103,8 @@ export const Config: Schema<Config> = Schema.object({
     nudge: Schema.boolean().default(true).description("记录戳一戳事件到历史时间线（`<nudge />`）"),
     wakeOnNudge: Schema.boolean().default(true).description("机器人自己被戳时自动唤醒回应"),
     nudgeWakeCooldownSeconds: Schema.natural()
-      .default(30)
-      .description("被戳唤醒冷却时间（秒，冷却期内仅记入历史不重复唤醒）"),
+      .default(0)
+      .description("被戳唤醒额外冷却时间（秒，默认 0 表示与 @ 一致仅通过对话防抖合并；大于 0 时在防抖回合结束后冷却期内仅记入历史不开启新回合）"),
     recall: Schema.boolean().default(true).description("记录撤回消息事件到历史时间线（`<recall />`）"),
     reaction: Schema.boolean().default(true).description("记录群消息表情回应事件到历史时间线（`<reaction />`）"),
     mute: Schema.boolean().default(true).description("记录成员禁言/解禁事件到历史时间线（`<mute />`）"),

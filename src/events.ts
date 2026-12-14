@@ -105,14 +105,45 @@ export const createMilkyEventBridge = (
   now: () => number = () => Date.now(),
 ): MilkyEventBridge => {
   const lastNudgeWakeByChannel = new Map<string, number>()
+  const inFlightNudgeWakeByChannel = new Map<string, number>()
 
   const shouldWakeForNudge = (channelKey: string, currentMs: number): boolean => {
     if (!config.events.wakeOnNudge) return false
     const cooldownMs = config.events.nudgeWakeCooldownSeconds * 1000
+    if (cooldownMs <= 0) return true
+    if ((inFlightNudgeWakeByChannel.get(channelKey) ?? 0) > 0) return true
     const prev = lastNudgeWakeByChannel.get(channelKey)
     if (prev !== undefined && currentMs - prev < cooldownMs) return false
-    lastNudgeWakeByChannel.set(channelKey, currentMs)
     return true
+  }
+
+  const emitNudge = async (
+    channelKey: string,
+    eventTime: number,
+    wake: boolean,
+    input: ChannelEventInput,
+  ): Promise<void> => {
+    if (!wake) {
+      await emitEvent(input)
+      return
+    }
+    const prevInFlight = inFlightNudgeWakeByChannel.get(channelKey) ?? 0
+    inFlightNudgeWakeByChannel.set(channelKey, prevInFlight + 1)
+    lastNudgeWakeByChannel.set(channelKey, Math.max(lastNudgeWakeByChannel.get(channelKey) ?? 0, eventTime))
+    try {
+      await emitEvent(input)
+    } finally {
+      const remaining = (inFlightNudgeWakeByChannel.get(channelKey) ?? 1) - 1
+      if (remaining <= 0) {
+        inFlightNudgeWakeByChannel.delete(channelKey)
+        lastNudgeWakeByChannel.set(
+          channelKey,
+          Math.max(lastNudgeWakeByChannel.get(channelKey) ?? 0, eventTime, now()),
+        )
+      } else {
+        inFlightNudgeWakeByChannel.set(channelKey, remaining)
+      }
+    }
   }
 
   const handleInternalEvent: MilkyEventBridge["handleInternalEvent"] = async (
@@ -144,13 +175,13 @@ export const createMilkyEventBridge = (
       const isTargetBot = to === selfId && from !== selfId
       const wake = isTargetBot && shouldWakeForNudge(`milky:${channelId}`, time)
       const text = `${from} ${actionText} ${to}${suffix ? ` ${suffix}` : ""}`.trim()
-      await emitEvent({
+      await emitNudge(`milky:${channelId}`, time, wake, {
         channel: { platform: "milky", channelId },
         name: "nudge",
         attributes: { from, to },
         text,
         time,
-        ...(wake ? { wake: true, wakeReason: text } : {}),
+        ...(wake ? { wake: true, wakeReason: text, debounce: true, actor: from } : {}),
       })
       return
     }
@@ -168,13 +199,13 @@ export const createMilkyEventBridge = (
       const isTargetBot = isSelfReceive && !isSelfSend
       const wake = isTargetBot && shouldWakeForNudge(`milky:${channelId}`, time)
       const text = `${from} ${actionText} ${to}${suffix ? ` ${suffix}` : ""}`.trim()
-      await emitEvent({
+      await emitNudge(`milky:${channelId}`, time, wake, {
         channel: { platform: "milky", channelId },
         name: "nudge",
         attributes: { from, to },
         text,
         time,
-        ...(wake ? { wake: true, wakeReason: text } : {}),
+        ...(wake ? { wake: true, wakeReason: text, debounce: true, actor: from, autoBind: true } : {}),
       })
       return
     }
