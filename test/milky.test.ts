@@ -9,11 +9,11 @@ import { defaultConfig, type Config } from "../src/config"
 import { createMilkyContextProvider } from "../src/context"
 import { buildMilkyElements } from "../src/elements"
 import { buildMilkyEventDeclarations, createMilkyEventBridge } from "../src/events"
-import type { MilkyBotHandle, MilkyGroupRole, MilkyInternal } from "../src/milky/client"
+import type { MilkyBotHandle, MilkyForwardedMessage, MilkyGroupRole, MilkyInternal } from "../src/milky/client"
 import { decodeMilkyMessageId, encodeMilkyMessageId, parseChannelScene } from "../src/milky/ids"
 import { formatReactionForHistory, resolveReactionInput } from "../src/milky/reactions"
 import { canModerateRole, createGroupRoleCache } from "../src/milky/roles"
-import { buildMilkyTools, summarizeSegments } from "../src/tools"
+import { buildMilkyTools, detectForwardImageMimeType, summarizeSegments } from "../src/tools"
 
 const makeConfig = (override?: {
   readonly actions?: Partial<Config["actions"]>
@@ -486,8 +486,77 @@ test("Milky forward element parser preserves <forward> semantics, extracts raw p
   assert.equal(forwardSpec.parse(el, { platform: "onebot", channelId: "888" }), undefined)
   assert.equal(forwardSpec.parse(h("milky:forward", {}), { platform: "milky", channelId: "888" }), undefined)
 
-  // summarizeSegments formats nested forward_id and rich Milky segment types
+  // Element-level preview (adapter-milky JSON-serialized string[], h.parse roundtrip, and in-memory string[]) works WITHOUT rawEvent
+  const selfContainedId = "wf1.WzIsImdfODg4ODg4IiwiNzQ5MjgzNzQ5MjgzNzQ5MjgzNyIsIjc0OTI4Mzc0OTI4Mzc0OTI4OTkiXQ"
+  const adapterForwardEl = h("milky:forward", {
+    forwardId: selfContainedId,
+    title: "群聊的聊天记录",
+    preview: JSON.stringify(["张三: 你好, 世界", "李四: <tag> & \"收到\""]),
+    summary: "查看2条转发消息",
+  })
+  const expectedParsedForward = {
+    attributes: {
+      forward_id: selfContainedId,
+      title: "群聊的聊天记录",
+      summary: "查看2条转发消息",
+    },
+    text: "张三: 你好, 世界\n李四: <tag> & \"收到\"",
+  }
+  assert.deepEqual(forwardSpec.parse(adapterForwardEl, { platform: "milky", channelId: "888" }), expectedParsedForward)
+
+  // Roundtrip through elements.join('') and h.parse(...) preserves exact preview lines with commas & XML special chars
+  const serialized = [adapterForwardEl].join("")
+  const reparsedEl = h.parse(serialized)[0]
+  assert.ok(reparsedEl !== undefined)
+  assert.deepEqual(forwardSpec.parse(reparsedEl, { platform: "milky", channelId: "888" }), expectedParsedForward)
+
+  // Direct in-memory string[] preview attribute is also supported
+  const inMemoryArrayEl = h("milky:forward", {
+    forwardId: "fwd-mem",
+    title: "聊天记录",
+    preview: ["甲: 第一行, 带逗号", "乙: 第二行"],
+  })
+  assert.deepEqual(forwardSpec.parse(inMemoryArrayEl, { platform: "milky", channelId: "888" }), {
+    attributes: { forward_id: "fwd-mem", title: "聊天记录" },
+    text: "甲: 第一行, 带逗号\n乙: 第二行",
+  })
+
+  // Element-level preview takes priority over context.rawEvent when both exist
+  assert.deepEqual(
+    forwardSpec.parse(adapterForwardEl, {
+      platform: "milky",
+      channelId: "888",
+      rawEvent: {
+        data: {
+          segments: [
+            {
+              type: "forward",
+              data: {
+                forward_id: selfContainedId,
+                title: "旧标题",
+                preview: ["不应覆盖元素自带预览"],
+                summary: "旧摘要",
+              },
+            },
+          ],
+        },
+      },
+    }),
+    expectedParsedForward,
+  )
+
+  // summarizeSegments formats reply, nested forward_id, and rich Milky segment types
   const summaryText = summarizeSegments([
+    {
+      type: "reply",
+      data: {
+        message_seq: 88,
+        sender_id: 20001,
+        sender_name: "张三",
+        time: 1_700_000_000,
+        segments: [{ type: "text", data: { text: "上一句原话" } }],
+      },
+    },
     { type: "text", data: { text: "看这个 " } },
     { type: "mention", data: { user_id: 20001, name: "张三" } },
     { type: "text", data: { text: " " } },
@@ -504,7 +573,7 @@ test("Milky forward element parser preserves <forward> semantics, extracts raw p
   ])
   assert.equal(
     summaryText,
-    "看这个 @张三 @全体成员[表情:doge][表情:可爱][表情:王者连招][表情:99999][表情包][文件:日志.txt][语音][视频][子聊天记录｜forward_id=fwd-nested-9]",
+    "[回复 张三(20001) #88: 上一句原话]看这个 @张三 @全体成员[表情:doge][表情:可爱][表情:王者连招][表情:99999][表情包][文件:日志.txt][语音][视频][子聊天记录｜forward_id=fwd-nested-9]",
   )
 
   // milky-forward-read returns soft error when backend RPC throws
@@ -533,4 +602,442 @@ test("Milky forward element parser preserves <forward> semantics, extracts raw p
   )
   assert.equal(failedRes.ok, false)
   assert.ok(failedRes.content.includes("forward_read_failed"))
+})
+
+test("milky-forward-read supports offset/limit pagination and enriches seq, userId, reply, and nested forwards", async () => {
+  const allMessages: MilkyForwardedMessage[] = Array.from({ length: 35 }, (_, idx) => {
+    if (idx === 0) {
+      return {
+        message_seq: 1001,
+        sender_id: 20001,
+        sender_name: "张三",
+        time: 1_700_000_001,
+        segments: [
+          {
+            type: "reply",
+            data: {
+              message_seq: 999,
+              sender_id: 20002,
+              sender_name: "李四",
+              time: 1_700_000_000,
+              segments: [{ type: "text", data: { text: "之前那条消息" } }],
+            },
+          },
+          { type: "text", data: { text: "我来回复一下" } },
+        ],
+      }
+    }
+    if (idx === 1) {
+      return {
+        message_seq: 1002,
+        sender_name: "王五",
+        avatar_url: "https://q.qlogo.cn/headimg_dl?dst_uin=30003&spec=640",
+        time: 1_700_000_002,
+        segments: [
+          {
+            type: "forward",
+            data: {
+              forward_id: "v1:2:g_888:100:200",
+              title: "嵌套的聊天记录",
+              summary: "查看3条转发消息",
+              preview: ["甲: 嵌套预览1", "乙: 嵌套预览2"],
+            },
+          },
+        ],
+      }
+    }
+    return {
+      message_seq: 1001 + idx,
+      sender_name: `群友${idx}`,
+      avatar_url: "https://q1.qlogo.cn/g?b=qq&nk=0&s=640",
+      time: 1_700_000_000 + idx,
+      segments: [{ type: "text", data: { text: `消息#${idx}` } }],
+    }
+  })
+
+  const baseMock = createMockBot({}).bot
+  const bot: MilkyBotHandle = {
+    ...baseMock,
+    internal: {
+      ...baseMock.internal,
+      getForwardedMessages: async () => ({ messages: allMessages }),
+    },
+  }
+
+  const forwardTool = buildMilkyTools(makeConfig(), () => bot).find(
+    (item) => item.definition.name === "milky-forward-read",
+  )
+  assert.ok(forwardTool !== undefined)
+
+  const ctx: ToolCallContext = {
+    characterId: defaultCharacterId,
+    channel: { platform: "milky", channelId: "888" },
+    direct: false,
+    triggerType: "message",
+    readInboundImage: () => undefined,
+  }
+
+  // Default page: offset=0, limit=30 -> returned=30, hasMore=true, nextOffset=30
+  const page1Res = await forwardTool.execute({ forwardId: "fwd-long" }, ctx)
+  assert.equal(page1Res.ok, true)
+  assert.equal(page1Res.images, undefined)
+  const page1 = JSON.parse(page1Res.content)
+  assert.equal(page1.total, 35)
+  assert.equal(page1.offset, 0)
+  assert.equal(page1.limit, 30)
+  assert.equal(page1.returned, 30)
+  assert.equal(page1.hasMore, true)
+  assert.equal(page1.nextOffset, 30)
+  assert.equal(page1.messages.length, 30)
+
+  // Node 0 has seq, explicit userId, and structured + inline reply summary
+  assert.deepEqual(page1.messages[0], {
+    index: 0,
+    seq: 1001,
+    userId: "20001",
+    sender: "张三",
+    time: 1_700_000_001,
+    content: "[回复 李四(20002) #999: 之前那条消息]我来回复一下",
+    reply: {
+      seq: 999,
+      userId: "20002",
+      sender: "李四",
+      time: 1_700_000_000,
+      content: "之前那条消息",
+    },
+  })
+
+  // Node 1 extracts userId from qlogo avatar_url and preserves full nested forward metadata
+  assert.deepEqual(page1.messages[1], {
+    index: 1,
+    seq: 1002,
+    userId: "30003",
+    sender: "王五",
+    time: 1_700_000_002,
+    content: "[嵌套的聊天记录｜查看3条转发消息｜forward_id=v1:2:g_888:100:200｜preview=甲: 嵌套预览1 / 乙: 嵌套预览2]",
+    forwards: [
+      {
+        forward_id: "v1:2:g_888:100:200",
+        title: "嵌套的聊天记录",
+        summary: "查看3条转发消息",
+        preview: ["甲: 嵌套预览1", "乙: 嵌套预览2"],
+      },
+    ],
+  })
+
+  // Node 2 has nk=0 masked avatar -> userId omitted cleanly
+  assert.equal("userId" in page1.messages[2], false)
+  assert.equal(page1.messages[2].seq, 1003)
+
+  // Second page using nextOffset=30 -> returned=5, hasMore=false, nextOffset=null
+  const page2Res = await forwardTool.execute({ forwardId: "fwd-long", offset: page1.nextOffset, limit: 30 }, ctx)
+  assert.equal(page2Res.ok, true)
+  const page2 = JSON.parse(page2Res.content)
+  assert.equal(page2.total, 35)
+  assert.equal(page2.offset, 30)
+  assert.equal(page2.returned, 5)
+  assert.equal(page2.hasMore, false)
+  assert.equal(page2.nextOffset, null)
+  assert.equal(page2.messages[0].index, 30)
+  assert.equal(page2.messages[0].seq, 1031)
+
+  // Out-of-range offset returns empty list cleanly; huge limit clamps to 100; invalid args return soft errors
+  const emptyPage = JSON.parse((await forwardTool.execute({ forwardId: "fwd-long", offset: 100, limit: 999 }, ctx)).content)
+  assert.equal(emptyPage.returned, 0)
+  assert.equal(emptyPage.limit, 100)
+  assert.equal(emptyPage.hasMore, false)
+  assert.equal(emptyPage.nextOffset, null)
+
+  assert.equal((await forwardTool.execute({ forwardId: "fwd-long", offset: -1 }, ctx)).ok, false)
+  assert.equal((await forwardTool.execute({ forwardId: "fwd-long", limit: 0 }, ctx)).ok, false)
+})
+
+test("milky-forward-read multimodal image fetching enforces magic bytes, caps, stream size limit, timeout, concurrency, and gen_N mapping", async () => {
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+  const gifBytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00])
+  const webpBytes = new Uint8Array([
+    0x52, 0x49, 0x46, 0x46, 0x20, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+  ])
+  const fakeHtmlBytes = new TextEncoder().encode("<html>not an image</html>")
+
+  assert.equal(detectForwardImageMimeType(pngBytes), "image/png")
+  assert.equal(detectForwardImageMimeType(jpegBytes), "image/jpeg")
+  assert.equal(detectForwardImageMimeType(gifBytes), "image/gif")
+  assert.equal(detectForwardImageMimeType(webpBytes), "image/webp")
+  assert.equal(detectForwardImageMimeType(fakeHtmlBytes), undefined)
+
+  const messagesWithImages: MilkyForwardedMessage[] = [
+    {
+      message_seq: 201,
+      sender_name: "甲",
+      time: 1_700_000_101,
+      segments: [
+        { type: "text", data: { text: "报错图：" } },
+        { type: "image", data: { temp_url: "https://cdn.example.com/slow-png", summary: "[图片]", sub_type: "normal" } },
+      ],
+    },
+    {
+      message_seq: 202,
+      sender_name: "乙",
+      time: 1_700_000_102,
+      segments: [
+        { type: "market_face", data: { url: "https://cdn.example.com/fast-webp", summary: "[吃瓜]" } },
+        { type: "image", data: { temp_url: "https://cdn.example.com/sticker-gif", summary: "猫猫头", sub_type: "sticker" } },
+      ],
+    },
+    {
+      message_seq: 203,
+      sender_name: "丙",
+      time: 1_700_000_103,
+      segments: [
+        { type: "image", data: { temp_url: "https://cdn.example.com/fast-jpeg", summary: "", sub_type: "normal" } },
+        { type: "image", data: { temp_url: "https://cdn.example.com/over-cap", summary: "", sub_type: "normal" } },
+      ],
+    },
+  ]
+
+  let activeFetches = 0
+  let peakConcurrency = 0
+  const fetchedUrls: string[] = []
+
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  const mockFetch: typeof globalThis.fetch = async (input) => {
+    const url = String(input)
+    fetchedUrls.push(url)
+    activeFetches += 1
+    peakConcurrency = Math.max(peakConcurrency, activeFetches)
+    try {
+      if (url.endsWith("/slow-png")) {
+        // Slower than /fast-webp to prove deterministic node-order slot assignment!
+        await delay(30)
+        return new Response(pngBytes, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        })
+      }
+      if (url.endsWith("/fast-webp")) {
+        await delay(5)
+        return new Response(webpBytes, {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        })
+      }
+      if (url.endsWith("/sticker-gif")) {
+        await delay(10)
+        return new Response(gifBytes, { status: 200 })
+      }
+      if (url.endsWith("/fast-jpeg")) {
+        await delay(5)
+        return new Response(jpegBytes, { status: 200 })
+      }
+      return new Response("not found", { status: 404 })
+    } finally {
+      activeFetches -= 1
+    }
+  }
+
+  const baseMock = createMockBot({}).bot
+  const bot: MilkyBotHandle = {
+    ...baseMock,
+    internal: {
+      ...baseMock.internal,
+      getForwardedMessages: async () => ({ messages: messagesWithImages }),
+    },
+  }
+
+  const forwardTool = buildMilkyTools(makeConfig(), () => bot, {
+    fetch: mockFetch,
+    maxImagesPerCall: 4,
+    maxImageBytes: 256,
+    imageFetchConcurrency: 2,
+    imageFetchTimeoutMs: 80,
+  }).find((item) => item.definition.name === "milky-forward-read")
+  assert.ok(forwardTool !== undefined)
+
+  const baseCtx: ToolCallContext = {
+    characterId: defaultCharacterId,
+    channel: { platform: "milky", channelId: "888" },
+    direct: false,
+    triggerType: "message",
+    readInboundImage: () => undefined,
+  }
+
+  // 1. Default call (includeImages omitted, no seqs/indices) does NOT fetch any images
+  const textOnlyRes = await forwardTool.execute({ forwardId: "fwd-img" }, baseCtx)
+  assert.equal(textOnlyRes.ok, true)
+  assert.equal(textOnlyRes.images, undefined)
+  assert.equal(fetchedUrls.length, 0)
+  const textOnlyJson = JSON.parse(textOnlyRes.content)
+  assert.equal(textOnlyJson.messages[0].imageCount, 1)
+  assert.equal(textOnlyJson.messages[1].imageCount, 2)
+
+  // 2. Filtered by seqs: only fetches seq 202 (and honors existing gen_1 in turn context -> assigns gen_2, gen_3!)
+  const ctxWithExistingGen1: ToolCallContext = {
+    ...baseCtx,
+    readInboundImage: (ref) =>
+      ref === "gen_1"
+        ? { ref: "gen_1", sha256: "0".repeat(64), mimeType: "image/png", byteLength: pngBytes.byteLength, bytes: pngBytes }
+        : undefined,
+  }
+  const filteredRes = await forwardTool.execute({ forwardId: "fwd-img", seqs: [202] }, ctxWithExistingGen1)
+  assert.equal(filteredRes.ok, true)
+  assert.equal(filteredRes.images?.length, 2)
+  assert.equal(filteredRes.images?.[0]?.mimeType, "image/webp")
+  assert.equal(filteredRes.images?.[1]?.mimeType, "image/gif")
+  assert.deepEqual(fetchedUrls, ["https://cdn.example.com/fast-webp", "https://cdn.example.com/sticker-gif"])
+  const filteredJson = JSON.parse(filteredRes.content)
+  assert.deepEqual(filteredJson.imageRefs, ["gen_2", "gen_3"])
+  assert.equal(filteredJson.messages[0].images, undefined)
+  assert.match(filteredJson.messages[1].content, /ref=gen_2 \(images\[0\]\)/)
+  assert.match(filteredJson.messages[1].content, /ref=gen_3 \(images\[1\]\)/)
+
+  // 3. Full includeImages=true across all nodes enforces concurrency <= 2, deterministic ordering, and maxImages cap = 4
+  fetchedUrls.length = 0
+  peakConcurrency = 0
+  const allImgRes = await forwardTool.execute({ forwardId: "fwd-img", includeImages: true }, baseCtx)
+  assert.equal(allImgRes.ok, true)
+  assert.equal(peakConcurrency, 2)
+  assert.equal(fetchedUrls.length, 4) // 5th image (/over-cap) skipped before fetch!
+  assert.ok(!fetchedUrls.some((u) => u.endsWith("/over-cap")))
+  assert.equal(allImgRes.images?.length, 4)
+  // Even though /slow-png took 30ms and /fast-webp took 5ms, images[0] is PNG (node 0) and images[1] is WEBP (node 1)
+  assert.deepEqual(
+    allImgRes.images?.map((img) => img.mimeType),
+    ["image/png", "image/webp", "image/gif", "image/jpeg"],
+  )
+  const allImgJson = JSON.parse(allImgRes.content)
+  assert.deepEqual(allImgJson.imageRefs, ["gen_1", "gen_2", "gen_3", "gen_4"])
+  assert.deepEqual(allImgJson.messages[2].images[1], {
+    status: "skipped",
+    reason: "max_images_exceeded",
+    kind: "image",
+    summary: "图片",
+  })
+  assert.match(allImgJson.messages[2].content, /未附带:max_images_exceeded/)
+
+  // 4. Safety guards & graceful degradation: oversized stream abort (no OOM), timeout, fake magic bytes, bad scheme, data URL
+  let streamChunksEmitted = 0
+  let streamCancelled = false
+  const validDataUrl = `data:image/png;base64,${Buffer.from(pngBytes).toString("base64")}`
+  const hazardMessages: MilkyForwardedMessage[] = [
+    {
+      message_seq: 0,
+      sender_name: "测试A",
+      time: 1_700_000_200,
+      segments: [
+        { type: "image", data: { temp_url: "https://cdn.example.com/oversized-stream", summary: "超大图", sub_type: "normal" } },
+        { type: "image", data: { temp_url: "https://cdn.example.com/oversized-header", summary: "声明超大图", sub_type: "normal" } },
+        { type: "image", data: { temp_url: "https://cdn.example.com/hanging", summary: "超时图", sub_type: "normal" } },
+      ],
+    },
+    {
+      message_seq: 0,
+      sender_name: "测试B",
+      time: 1_700_000_201,
+      segments: [
+        { type: "image", data: { temp_url: "https://cdn.example.com/fake-png", summary: "伪装图", sub_type: "normal" } },
+        { type: "image", data: { temp_url: "file:///etc/passwd", summary: "本地路径", sub_type: "normal" } },
+        { type: "image", data: { temp_url: validDataUrl, summary: "内联图", sub_type: "normal" } },
+      ],
+    },
+  ]
+
+  const hazardFetch: typeof globalThis.fetch = async (input) => {
+    const url = String(input)
+    if (url.endsWith("/oversized-stream")) {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          streamChunksEmitted += 1
+          if (streamChunksEmitted > 10_000) {
+            controller.close()
+            return
+          }
+          controller.enqueue(new Uint8Array(60))
+        },
+        cancel() {
+          streamCancelled = true
+        },
+      })
+      return new Response(stream, { status: 200 })
+    }
+    if (url.endsWith("/oversized-header")) {
+      return new Response(pngBytes, { status: 200, headers: { "content-length": "999999" } })
+    }
+    if (url.endsWith("/hanging")) {
+      return await new Promise<Response>(() => {})
+    }
+    if (url.endsWith("/fake-png")) {
+      return new Response(fakeHtmlBytes, { status: 200, headers: { "content-type": "image/png" } })
+    }
+    return new Response("err", { status: 500 })
+  }
+
+  const hazardBot: MilkyBotHandle = {
+    ...baseMock,
+    internal: {
+      ...baseMock.internal,
+      getForwardedMessages: async () => ({ messages: hazardMessages }),
+    },
+  }
+
+  const hazardTool = buildMilkyTools(makeConfig(), () => hazardBot, {
+    fetch: hazardFetch,
+    maxImagesPerCall: 6,
+    maxImageBytes: 128,
+    imageFetchConcurrency: 2,
+    imageFetchTimeoutMs: 40,
+  }).find((item) => item.definition.name === "milky-forward-read")
+  assert.ok(hazardTool !== undefined)
+
+  // Both nodes have seq=0; verify indices filtering targets individual node first, then full run degrades each hazard gracefully
+  const indexFilteredRes = await hazardTool.execute({ forwardId: "fwd-hazard", indices: [1] }, baseCtx)
+  assert.equal(indexFilteredRes.ok, true)
+  assert.equal(indexFilteredRes.images?.length, 1)
+  const indexFilteredJson = JSON.parse(indexFilteredRes.content)
+  assert.equal(indexFilteredJson.messages[0].images, undefined)
+  assert.deepEqual(
+    indexFilteredJson.messages[1].images.map((i: { status: string; reason?: string; ref?: string }) =>
+      i.status === "attached" ? `attached:${i.ref}` : `${i.status}:${i.reason}`,
+    ),
+    ["failed:unsupported_image_format", "failed:unsupported_url_scheme", "attached:gen_1"],
+  )
+
+  // Full hazard run across both nodes (maxImages=6 up to configured cap)
+  const fullHazardRes = await hazardTool.execute({ forwardId: "fwd-hazard", includeImages: true, maxImages: 6 }, baseCtx)
+  assert.equal(fullHazardRes.ok, true)
+  assert.equal(streamCancelled, true)
+  assert.ok(streamChunksEmitted <= 4) // 10,000-chunk stream cancelled immediately right after crossing 128 bytes!
+  assert.equal(fullHazardRes.images?.length, 1)
+  const fullHazardJson = JSON.parse(fullHazardRes.content)
+  assert.deepEqual(
+    fullHazardJson.messages[0].images.map((i: { status: string; reason?: string }) => `${i.status}:${i.reason}`),
+    ["failed:image_too_large", "failed:image_too_large", "failed:download_timeout"],
+  )
+  assert.equal(fullHazardJson.messages[1].images[2].status, "attached")
+  assert.equal(fullHazardJson.messages[1].images[2].ref, "gen_1")
+
+  // 5. Total attached byte cap (maxTotalImageBytes) and outOfPageTargetOffsets hint
+  const totalByteCapTool = buildMilkyTools(makeConfig(), () => bot, {
+    fetch: mockFetch,
+    maxImagesPerCall: 4,
+    maxImageBytes: 64,
+    maxTotalImageBytes: 20, // First PNG (12 bytes) fits; second WEBP (16 bytes) exceeds 20-byte total cap!
+  }).find((item) => item.definition.name === "milky-forward-read")
+  assert.ok(totalByteCapTool !== undefined)
+
+  const totalCapRes = await totalByteCapTool.execute({ forwardId: "fwd-img", includeImages: true }, baseCtx)
+  assert.equal(totalCapRes.ok, true)
+  assert.equal(totalCapRes.images?.length, 1)
+  const totalCapJson = JSON.parse(totalCapRes.content)
+  assert.equal(totalCapJson.messages[0].images[0].status, "attached")
+  assert.equal(totalCapJson.messages[1].images[0].status, "skipped")
+  assert.equal(totalCapJson.messages[1].images[0].reason, "total_image_bytes_exceeded")
+
+  // Requesting seq=203 while viewing page limit=2 (indices 0..1) surfaces outOfPageTargetOffsets=[2]
+  const outOfPageRes = await forwardTool.execute({ forwardId: "fwd-img", offset: 0, limit: 2, seqs: [203] }, baseCtx)
+  assert.equal(outOfPageRes.ok, true)
+  const outOfPageJson = JSON.parse(outOfPageRes.content)
+  assert.deepEqual(outOfPageJson.outOfPageTargetOffsets, [2])
 })
