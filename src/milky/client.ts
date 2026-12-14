@@ -131,6 +131,7 @@ export interface MilkyInternal {
 
 export interface MilkyBotHandle {
   readonly selfId: string
+  readonly endpoint?: string | undefined
   readonly internal: MilkyInternal
 }
 
@@ -154,7 +155,14 @@ export const resolveOnlineMilkyBot = (ctx: Context): MilkyBotHandle | undefined 
     if (bot.platform !== "milky") continue
     if (bot.status !== Universal.Status.ONLINE) continue
     if (!isMilkyInternal(bot.internal)) continue
-    return { selfId: bot.selfId, internal: bot.internal }
+    const rawEndpoint =
+      typeof bot.config === "object" && bot.config !== null ? Reflect.get(bot.config, "endpoint") : undefined
+    const endpoint = typeof rawEndpoint === "string" && rawEndpoint.trim() !== "" ? rawEndpoint.trim() : undefined
+    return {
+      selfId: bot.selfId,
+      ...(endpoint === undefined ? {} : { endpoint }),
+      internal: bot.internal,
+    }
   }
   return undefined
 }

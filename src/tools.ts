@@ -18,6 +18,9 @@ const MaxForwardIdChars = 500
 const MaxReplyPreviewChars = 120
 const MaxNestedPreviewLines = 4
 const MaxNestedPreviewLineChars = 80
+// QQ 合并转发脱敏占位 UIN（1094950020）与群匿名占位 UIN（80000000），并非真实用户 QQ 号
+const MaskedPlaceholderUins: ReadonlySet<number> = new Set([1094950020, 80000000])
+const LoopbackHosts: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "0.0.0.0", "[::1]", "::1"])
 
 export type ForwardImageMimeType = GeneratedImage["mimeType"]
 export type ForwardVisualKind = "image" | "sticker" | "market_face"
@@ -342,7 +345,7 @@ const extractNodeSeq = (item: MilkyForwardedMessage): number | null => {
 
 const extractNodeUserId = (item: MilkyForwardedMessage): string | undefined => {
   const directId = parseSafePositiveIntArg(item.sender_id ?? item.user_id)
-  if (directId !== undefined) return String(directId)
+  if (directId !== undefined && !MaskedPlaceholderUins.has(directId)) return String(directId)
   if (typeof item.avatar_url === "string" && item.avatar_url.trim() !== "") {
     try {
       const parsed = new URL(item.avatar_url)
@@ -350,13 +353,46 @@ const extractNodeUserId = (item: MilkyForwardedMessage): string | undefined => {
       if (host === "qlogo.cn" || host.endsWith(".qlogo.cn")) {
         const candidate = parsed.searchParams.get("dst_uin") ?? parsed.searchParams.get("nk") ?? undefined
         const avatarUid = parsePositiveInt(candidate)
-        if (avatarUid !== undefined) return String(avatarUid)
+        if (avatarUid !== undefined && !MaskedPlaceholderUins.has(avatarUid)) return String(avatarUid)
       }
     } catch {
       // 忽略无效头像 URL
     }
   }
   return undefined
+}
+
+export const resolveForwardMediaUrl = (rawUrl: string, botEndpoint: string | undefined): string => {
+  if (rawUrl === "" || rawUrl.startsWith("data:") || botEndpoint === undefined || botEndpoint.trim() === "") {
+    return rawUrl
+  }
+  let endpointUrl: URL
+  try {
+    endpointUrl = new URL(botEndpoint.trim())
+  } catch {
+    return rawUrl
+  }
+  if (endpointUrl.protocol !== "http:" && endpointUrl.protocol !== "https:") {
+    return rawUrl
+  }
+  if (rawUrl.startsWith("/")) {
+    return new URL(rawUrl, endpointUrl.origin).toString()
+  }
+  try {
+    const parsed = new URL(rawUrl)
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      LoopbackHosts.has(parsed.hostname.toLowerCase()) &&
+      !LoopbackHosts.has(endpointUrl.hostname.toLowerCase())
+    ) {
+      parsed.protocol = endpointUrl.protocol
+      parsed.host = endpointUrl.host
+      return parsed.toString()
+    }
+  } catch {
+    // 交由下游统一校验无效 URL
+  }
+  return rawUrl
 }
 
 type ImageDownloadOutcome =
@@ -855,15 +891,16 @@ export const buildMilkyTools = (
             for (const [nodeLocalIndex, node] of preparedNodes.entries()) {
               if (!node.targetedForImages) continue
               for (const visual of node.visuals) {
-                if (visual.url === "") {
+                const resolvedUrl = resolveForwardMediaUrl(visual.url, bot.endpoint)
+                if (resolvedUrl === "") {
                   pendingSlots.push({ nodeLocalIndex, visual, precheckError: "missing_url" })
                   continue
                 }
-                if (!visual.url.startsWith("data:")) {
+                if (!resolvedUrl.startsWith("data:")) {
                   let schemeOk = false
                   let validUrl = false
                   try {
-                    const u = new URL(visual.url)
+                    const u = new URL(resolvedUrl)
                     validUrl = true
                     schemeOk = u.protocol === "http:" || u.protocol === "https:"
                   } catch {
@@ -883,7 +920,7 @@ export const buildMilkyTools = (
                   continue
                 }
                 const downloadTaskIndex = downloadUrls.length
-                downloadUrls.push(visual.url)
+                downloadUrls.push(resolvedUrl)
                 pendingSlots.push({ nodeLocalIndex, visual, downloadTaskIndex })
               }
             }

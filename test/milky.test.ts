@@ -13,7 +13,7 @@ import type { MilkyBotHandle, MilkyForwardedMessage, MilkyGroupRole, MilkyIntern
 import { decodeMilkyMessageId, encodeMilkyMessageId, parseChannelScene } from "../src/milky/ids"
 import { formatReactionForHistory, resolveReactionInput } from "../src/milky/reactions"
 import { canModerateRole, createGroupRoleCache } from "../src/milky/roles"
-import { buildMilkyTools, detectForwardImageMimeType, summarizeSegments } from "../src/tools"
+import { buildMilkyTools, detectForwardImageMimeType, resolveForwardMediaUrl, summarizeSegments } from "../src/tools"
 
 const makeConfig = (override?: {
   readonly actions?: Partial<Config["actions"]>
@@ -725,9 +725,41 @@ test("milky-forward-read supports offset/limit pagination and enriches seq, user
     ],
   })
 
-  // Node 2 has nk=0 masked avatar -> userId omitted cleanly
+  // Node 2 has nk=0 masked avatar -> userId omitted cleanly; QQ multiForwardMsg placeholder 1094950020 is also filtered
   assert.equal("userId" in page1.messages[2], false)
   assert.equal(page1.messages[2].seq, 1003)
+
+  const maskedBot: MilkyBotHandle = {
+    ...baseMock,
+    internal: {
+      ...baseMock.internal,
+      getForwardedMessages: async () => ({
+        messages: [
+          {
+            message_seq: 1,
+            sender_name: "脱敏群友",
+            avatar_url: "https://q.qlogo.cn/headimg_dl?dst_uin=1094950020&spec=640",
+            time: 1_700_000_010,
+            segments: [{ type: "text", data: { text: "脱敏消息" } }],
+          },
+          {
+            message_seq: 2,
+            sender_id: 80000000,
+            sender_name: "匿名群友",
+            time: 1_700_000_011,
+            segments: [{ type: "text", data: { text: "匿名消息" } }],
+          },
+        ],
+      }),
+    },
+  }
+  const maskedTool = buildMilkyTools(makeConfig(), () => maskedBot).find(
+    (item) => item.definition.name === "milky-forward-read",
+  )
+  assert.ok(maskedTool !== undefined)
+  const maskedJson = JSON.parse((await maskedTool.execute({ forwardId: "fwd-masked" }, ctx)).content)
+  assert.equal("userId" in maskedJson.messages[0], false)
+  assert.equal("userId" in maskedJson.messages[1], false)
 
   // Second page using nextOffset=30 -> returned=5, hasMore=false, nextOffset=null
   const page2Res = await forwardTool.execute({ forwardId: "fwd-long", offset: page1.nextOffset, limit: 30 }, ctx)
@@ -1040,4 +1072,18 @@ test("milky-forward-read multimodal image fetching enforces magic bytes, caps, s
   assert.equal(outOfPageRes.ok, true)
   const outOfPageJson = JSON.parse(outOfPageRes.content)
   assert.deepEqual(outOfPageJson.outOfPageTargetOffsets, [2])
+
+  // 6. Loopback & relative media temp_url normalization against remote bot.endpoint
+  assert.equal(
+    resolveForwardMediaUrl("http://127.0.0.1:8082/media/tok1", "http://192.168.5.203:8082"),
+    "http://192.168.5.203:8082/media/tok1",
+  )
+  assert.equal(
+    resolveForwardMediaUrl("/media/tok2", "http://192.168.5.203:8082/api"),
+    "http://192.168.5.203:8082/media/tok2",
+  )
+  assert.equal(
+    resolveForwardMediaUrl("https://gchat.qpic.cn/gchatpic_new/1/2/3/0", "http://192.168.5.203:8082"),
+    "https://gchat.qpic.cn/gchatpic_new/1/2/3/0",
+  )
 })
