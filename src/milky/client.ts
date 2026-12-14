@@ -58,10 +58,19 @@ export interface MilkyEssenceMessage {
   readonly operation_time: number
 }
 
+export interface MilkyForwardedSegment {
+  readonly type: string
+  readonly data?: Readonly<Record<string, unknown>>
+}
+
 export interface MilkyForwardedMessage {
+  readonly message_seq?: number | undefined
+  readonly sender_id?: number | string | undefined
+  readonly user_id?: number | string | undefined
   readonly sender_name: string
+  readonly avatar_url?: string | undefined
   readonly time: number
-  readonly segments: ReadonlyArray<{ readonly type: string; readonly data?: Readonly<Record<string, unknown>> }>
+  readonly segments: ReadonlyArray<MilkyForwardedSegment>
 }
 
 export interface MilkyMessageSummary {
